@@ -576,6 +576,17 @@ const VISIBLE_HOURS = 12;
 const SLOTS_PER_HOUR = 2; // FullCalendar's default 30-minute slotDuration
 const MIN_SLOT_PX = 12;
 
+// A two-finger pinch on the Day or Week grid changes how many hours fill the
+// grid, between MIN_ZOOM_HOURS and MAX_ZOOM_HOURS; the choice is kept per device.
+const ZOOM_KEY = 'cal_zoom_hours';
+const MIN_ZOOM_HOURS = 2;
+const MAX_ZOOM_HOURS = 24;
+let visibleHours = VISIBLE_HOURS;
+try {
+  const stored = parseFloat(localStorage.getItem(ZOOM_KEY));
+  if (stored >= MIN_ZOOM_HOURS && stored <= MAX_ZOOM_HOURS) visibleHours = stored;
+} catch { /* private mode, quota, etc. */ }
+
 function visibleStartHour() {
   return Math.min(LATEST_START_HOUR, new Date().getHours());
 }
@@ -587,15 +598,22 @@ function visibleScrollTime() {
 }
 let slotMinTimeSpelling = '00:00:00';
 
-function fitWorkHours() {
+// One extra slot keeps the last hour's line and label clear of the edge.
+function slotPxFor(scroller, hours) {
+  const slots = hours * SLOTS_PER_HOUR + 1;
+  return Math.max(MIN_SLOT_PX, Math.floor(scroller.clientHeight / slots));
+}
+
+// `anchor` ({ minutes, offset }) keeps that time of day `offset` px below the
+// top of the grid, so a pinch zooms around the fingers.
+function fitWorkHours(anchor) {
   if (!calendar || !calendar.view.type.startsWith('timeGrid')) return;
   const root = document.getElementById('calendar');
   const scroller = root.querySelector('.fc-timegrid-body')?.closest('.fc-scroller');
   if (!scroller || !scroller.clientHeight) return;
 
-  // One extra slot keeps the last hour's line and label clear of the edge.
-  const slots = VISIBLE_HOURS * SLOTS_PER_HOUR + 1;
-  const px = `${Math.max(MIN_SLOT_PX, Math.floor(scroller.clientHeight / slots))}px`;
+  const slotPx = slotPxFor(scroller, visibleHours);
+  const px = `${slotPx}px`;
   if (root.style.getPropertyValue('--slot-height') === px) return;
 
   // A refit after the first (a resize, or another week's all-day row taking
@@ -611,7 +629,99 @@ function fitWorkHours() {
   // same time, spelled differently, does.
   slotMinTimeSpelling = slotMinTimeSpelling === '00:00:00' ? '00:00' : '00:00:00';
   calendar.setOption('slotMinTime', slotMinTimeSpelling);
-  calendar.scrollToTime(scrollTime);
+  if (anchor) {
+    const grid = root.querySelector('.fc-timegrid-body')?.closest('.fc-scroller');
+    if (grid) grid.scrollTop = (anchor.minutes / (60 / SLOTS_PER_HOUR)) * slotPx - anchor.offset;
+  } else {
+    calendar.scrollToTime(scrollTime);
+  }
+}
+
+// While the fingers move, the grid is only stretched (a transform, no
+// re-render), which keeps it smooth; the rows get their real height once, when
+// the fingers lift. pinchGuard() is true during a pinch and just after it, so a
+// finger resting on the grid does not also create or move an event.
+let pinchedAt = 0;
+let pinching = false;
+function pinchGuard() {
+  return pinching || Date.now() - pinchedAt < 600;
+}
+
+function setupPinchZoom(el) {
+  let pinch = null;
+  let frame = 0;
+
+  const spread = (touches) => Math.hypot(
+    touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY
+  );
+  const midOffset = (touches, scroller) =>
+    (touches[0].clientY + touches[1].clientY) / 2 - scroller.getBoundingClientRect().top;
+
+  const onMove = (ev) => {
+    if (!pinch || ev.touches.length !== 2) return;
+    if (ev.cancelable) ev.preventDefault(); // ours, not a two-finger scroll
+    const hours = pinch.hours * (pinch.spread / Math.max(1, spread(ev.touches)));
+    pinch.newHours = Math.min(MAX_ZOOM_HOURS, Math.max(MIN_ZOOM_HOURS, hours));
+    // Stretch by exactly what the new row height will be, so nothing shifts on release.
+    pinch.scale = slotPxFor(pinch.scroller, pinch.newHours) / pinch.slotPx;
+    pinch.offset = midOffset(ev.touches, pinch.scroller);
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (pinch) pinch.body.style.transform = `scaleY(${pinch.scale})`;
+    });
+  };
+
+  const onEnd = () => {
+    if (!pinch) return;
+    const { scroller, body, origin, scale, slotPx, offset, newHours, targets } = pinch;
+    for (const target of targets) {
+      target.removeEventListener('touchmove', onMove);
+      target.removeEventListener('touchend', onEnd);
+      target.removeEventListener('touchcancel', onEnd);
+    }
+    pinch = null;
+    pinching = false;
+    pinchedAt = Date.now();
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+
+    // The time of day now under the fingers, read back through the stretch.
+    const y = origin + (scroller.scrollTop + offset - origin) / scale;
+    const minutes = (y / slotPx) * (60 / SLOTS_PER_HOUR);
+    body.style.transform = '';
+    body.style.transformOrigin = '';
+    visibleHours = newHours;
+    fitWorkHours({ minutes, offset });
+    calendar.unselect();
+    try { localStorage.setItem(ZOOM_KEY, String(visibleHours)); } catch { /* private mode, quota, etc. */ }
+  };
+
+  el.addEventListener('touchstart', (ev) => {
+    if (pinch || ev.touches.length !== 2 || !calendar.view.type.startsWith('timeGrid')) return;
+    const body = el.querySelector('.fc-timegrid-body');
+    const scroller = body?.closest('.fc-scroller');
+    const slotPx = parseFloat(el.style.getPropertyValue('--slot-height'));
+    if (!scroller || !slotPx || ![...ev.touches].every((t) => scroller.contains(t.target))) return;
+    const offset = midOffset(ev.touches, scroller);
+    const origin = scroller.scrollTop + offset;
+    pinch = {
+      scroller, body, slotPx, origin, offset,
+      spread: Math.max(1, spread(ev.touches)),
+      hours: visibleHours,
+      newHours: visibleHours,
+      scale: 1,
+      // Touches keep going to the elements they started on, even if a refresh
+      // replaces them meanwhile, so listen there (as setupSwipe does).
+      targets: [...new Set([...ev.touches].map((t) => t.target))],
+    };
+    pinching = true;
+    body.style.transformOrigin = `0 ${origin}px`;
+    for (const target of pinch.targets) {
+      target.addEventListener('touchmove', onMove, { passive: false });
+      target.addEventListener('touchend', onEnd, { passive: true });
+      target.addEventListener('touchcancel', onEnd, { passive: true });
+    }
+  }, { passive: true });
 }
 
 // Strictly-before-today (local midnight) test shared by dayCellClassNames.
@@ -749,18 +859,20 @@ function initCalendar() {
     editable: true,
     dayCellClassNames: (arg) => (isSpentDate(arg.date) ? ['day-spent'] : []),
     eventClassNames,
-    eventDrop: handleEventChange,
-    eventResize: handleEventChange,
+    eventDrop: (info) => (pinchGuard() ? info.revert() : handleEventChange(info)),
+    eventResize: (info) => (pinchGuard() ? info.revert() : handleEventChange(info)),
     events: (info, success, failure) => loadEvents(info).then(success, failure),
     eventClick: (info) => {
       info.jsEvent.preventDefault();
+      if (pinchGuard()) return;
       openModal(info.event);
     },
     select: (info) => {
-      openEventForm({ start: info.start, end: info.end, allDay: info.allDay });
+      if (!pinchGuard()) openEventForm({ start: info.start, end: info.end, allDay: info.allDay });
       calendar.unselect();
     },
     dateClick: (info) => {
+      if (pinchGuard()) return;
       if (calendar.view.type === 'dayGridMonth') {
         openDayModal(info.date);
       } else {
@@ -794,6 +906,7 @@ function initCalendar() {
     }));
 
   setupSwipe(document.getElementById('calendar'));
+  setupPinchZoom(document.getElementById('calendar'));
 
   // FullCalendar only re-measures on window resize. The sidebar sliding open or
   // shut, and all-day events growing the header, resize it without one.
@@ -967,6 +1080,7 @@ function setupSwipe(el) {
   // the finger started on. Touch events keep going to that element but no
   // longer bubble up to `el`, so listen on the element itself.
   el.addEventListener('touchstart', (ev) => {
+    if (ev.touches.length !== 1 && start && mode === 'x' && peek && !sliding) endPeek(false);
     if (sliding || peek || ev.touches.length !== 1) { start = null; return; }
     const t = ev.touches[0];
     start = { x: t.clientX, y: t.clientY, time: Date.now(), target: ev.target };
